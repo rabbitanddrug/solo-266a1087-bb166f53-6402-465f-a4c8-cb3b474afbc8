@@ -13,6 +13,8 @@ from .models import (
     BackfillReport,
     BackfillRequest,
     HealthResponse,
+    PathVerificationRequest,
+    PathVerificationResponse,
     QueryResponse,
     SubmitReport,
     SubmitRequest,
@@ -22,6 +24,7 @@ from .store import (
     PRIMARY,
     Reconciler,
     RecordOutsideWindow,
+    TopologyError,
     WindowMismatch,
     WindowNotFound,
 )
@@ -188,6 +191,25 @@ def create_app(db_path: str | None = None) -> FastAPI:
                 },
             ) from exc
         return QueryResponse(**payload)
+
+    @app.post(
+        "/path-verifications",
+        response_model=PathVerificationResponse,
+    )
+    def verify_paths(
+        body: PathVerificationRequest,
+        request: Request,
+    ) -> PathVerificationResponse:
+        """Reconstruct candidate paths of a persistent flow from archives."""
+        reconciler = get_reconciler(request)
+        try:
+            payload = reconciler.verify_paths(body.model_dump())
+        except TopologyError as exc:
+            raise HTTPException(
+                status_code=422,
+                detail={"error": "invalid_topology", "reason": str(exc)},
+            ) from exc
+        return PathVerificationResponse(**payload)
 
     @app.exception_handler(ValueError)
     async def value_error_handler(

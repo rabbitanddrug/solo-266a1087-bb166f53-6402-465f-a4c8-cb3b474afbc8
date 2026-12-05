@@ -154,6 +154,85 @@ Returns `windows`, `archived_records`, `conflicts`, `gaps` and a
 `summary` (`expected_records`, `archived_records`, `conflict_records`,
 `gap_records`, `pending_backfill_records`).
 
+## Path verification (路径核查)
+
+After a link switch, the NMS can narrow down where a persistent flow may
+have travelled.  `POST /path-verifications` takes:
+
+- the flow **five-tuple** (`src_ip`, `dst_ip`, `src_port`, `dst_port`,
+  `protocol`);
+- a closed **investigation window** in aligned UTC milliseconds
+  (`start_ms`/`end_ms`);
+- a **directed acyclic topology** whose nodes are observation points, each
+  identified by an export session and an observation domain;
+- the `ingress_node` and `egress_node`.
+
+Each candidate path must be a directed node sequence from ingress to
+egress along topology edges.  For every observation point on the path the
+service selects clean **archived** records (positions currently in
+conflict are excluded) that:
+
+1. carry the identical five-tuple inside the decoded record;
+2. carry aligned UTC-ms fields `window_start_ms`/`window_end_ms` whose
+   closed interval shares at least one instant with the investigation
+   window.
+
+Records missing the time fields, with reversed intervals, or whose
+windows never meet the investigation window are not evidence.  Every hop
+reports the deterministically chosen record (`window_start_seq`,
+`position`, `seq`, archived `source`, full record and its UTC-ms window)
+plus any equally valid alternatives at that hop.  The path-level
+`overlap_start_ms`/`overlap_end_ms` is the common instant of every hop
+window and the investigation window; it is `null` when the hop windows
+each intersect the investigation window but share no instant among
+themselves.
+
+Responses distinguish three cases: `no_complete_evidence`,
+`single_candidate` and `multiple_candidates`.  At most two paths are
+returned (`results_truncated` reports further candidates), and paths are
+deduplicated by their observation-point sequence. `nodes_without_evidence`
+lists topology nodes without any usable matching record.
+
+### Committed-state semantics
+
+Every submission and backfill bumps a monotonic `commit_seq`.  A
+verification reads one SQLite snapshot under a single read transaction
+and returns the `commit_seq` it read, so supplementary submissions
+("补交") can keep committing while a search runs without changing its
+answer.  Re-running the verification later naturally includes newly
+backfilled evidence and automatically excludes records whose positions
+have since become conflicts — no explicit state version is needed.
+
+### Example request
+
+```json
+{
+  "flow": {
+    "src_ip": "203.0.113.10", "dst_ip": "198.51.100.20",
+    "src_port": 50001, "dst_port": 443, "protocol": 6
+  },
+  "investigation_window": {"start_ms": 1700000000000, "end_ms": 1700000060000},
+  "topology": {
+    "nodes": [
+      {"node_id": "ing", "session_id": "s-ing", "observation_domain_id": 101},
+      {"node_id": "a",   "session_id": "s-a",   "observation_domain_id": 102},
+      {"node_id": "b",   "session_id": "s-b",   "observation_domain_id": 103},
+      {"node_id": "eg",  "session_id": "s-eg",  "observation_domain_id": 104}
+    ],
+    "edges": [
+      {"source": "ing", "target": "a"}, {"source": "ing", "target": "b"},
+      {"source": "a", "target": "eg"},  {"source": "b", "target": "eg"}
+    ]
+  },
+  "ingress_node": "ing",
+  "egress_node": "eg"
+}
+```
+
+Malformed topologies (unknown edge endpoints, self loops, duplicate
+nodes/edges, directed cycles) and unknown ingress/egress nodes fail with
+`422` and an `invalid_topology` error detail.
+
 ## Running
 
 ### Docker Compose
@@ -175,16 +254,21 @@ uvicorn app.main:app --port 8000
 
 Interactive docs are at `http://localhost:8000/docs`.
 
-### Executable example
+### Executable examples
 
 ```bash
 docker compose up --build -d
 python3 examples/demo.py http://localhost:8000
+python3 examples/path_demo.py http://localhost:8000
 ```
 
-The demo walks through a wrap-around window, a backup-then-backfill cycle,
-an idempotent retry and a late-arriving conflict. It needs only the Python
-standard library.
+`demo.py` walks through a wrap-around window, a backup-then-backfill
+cycle, an idempotent retry and a late-arriving conflict. `path_demo.py`
+drives the path-verification API: one branch dark (single candidate), a
+supplementary submission lighting up the second branch (two candidates),
+per-hop alternatives, an idempotent backup re-delivery/backfill, and a
+late conflict removing one branch. Both need only the Python standard
+library.
 
 ## Tests
 
@@ -195,7 +279,10 @@ python3 -m pytest -q
 
 The suite covers window arithmetic across 2**32 wrap, per-domain and
 per-session isolation, idempotent re-delivery, backfill skip rules,
-late conflicts after archive, gap partitioning and the HTTP layer.
+late conflicts after archive, gap partitioning, DAG validation and path
+enumeration, path-evidence selection (tuple match, closed UTC-ms
+intersection, conflict exclusion, backfilled evidence), the two-path
+cap, committed-state progression and the HTTP layer.
 
 ## Status
 

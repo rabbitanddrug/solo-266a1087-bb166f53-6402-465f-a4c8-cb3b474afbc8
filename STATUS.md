@@ -7,7 +7,33 @@
   - `POST /sessions/{session_id}/domains/{domain_id}/backup/submissions`
   - `POST /sessions/{session_id}/domains/{domain_id}/backfill`
   - `GET  /sessions/{session_id}/domains/{domain_id}/query`
+  - `POST /path-verifications` — path verification (路径核查)
   - `GET  /health`
+- **Path verification** (`app/topology.py`, `Reconciler.verify_paths`):
+  - Input: five-tuple, closed UTC-ms investigation window, DAG topology
+    of observation points (each `(export session, observation domain)`),
+    ingress and egress nodes.
+  - Topology validation rejects duplicate nodes/edges, unknown edge
+    endpoints, self loops and directed cycles (`422 invalid_topology`).
+  - DAG path enumeration from ingress to egress in deterministic order,
+    with an enumeration safety bound and truncation flag.
+  - Per-hop evidence = clean archived records with the identical
+    five-tuple and `window_start_ms`/`window_end_ms` closed interval
+    intersecting the investigation window; conflicted positions are
+    excluded; missing/malformed time fields are skipped.
+  - Per-hop output: chosen record with window start sequence number,
+    window position, seq, source and UTC-ms window, plus alternatives.
+  - Path-level overlap of all hop windows and the investigation window;
+    `null` when the hops share no common instant.
+  - `no_complete_evidence` / `single_candidate` /
+    `multiple_candidates`, dedup by observation-point sequence, at most
+    two paths returned with `results_truncated`, plus
+    `nodes_without_evidence`.
+  - **Committed-state snapshots**: every submission/backfill bumps a
+    monotonic `commit_seq` (new `meta` table); each verification reads
+    one SQLite read transaction and reports its `commit_seq`, so
+    concurrent 补交 cannot change an in-flight answer and re-verification
+    picks up backfilled evidence and newly conflicted records.
 - **Per export-session and observation-domain state** in SQLite
   (persistent; WAL mode; survives restart).
 - **32-bit wrap-safe window positions**: a record's slot is
@@ -33,7 +59,19 @@
 
 ## Verified
 
-- `python3 -m pytest -q` → **46 passed**.
+- `python3 -m pytest -q` → **85 passed** (46 pre-existing + 39 new:
+  12 topology/DAG unit tests, 18 engine-level verification tests,
+  9 HTTP-level verification tests).
+- New tests cover: diamond single/multiple/no-evidence classification;
+  closed-window endpoint touching and non-intersection; five-tuple
+  mismatch exclusion; conflicted archived positions excluded and later
+  conflicts dropping a branch on re-verification; backfilled records
+  becoming evidence; multiple matching records per hop with
+  deterministic choice and alternatives; two-path cap and truncation;
+  null path overlap when hop windows are pairwise disjoint; commit-seq
+  progression and snapshot consistency under a concurrent submission
+  thread; session/domain isolation; DAG cycle/self-loop/duplicate/
+  unknown-node rejection; reversed time windows and bad tuples → 422.
 - Unit tests over window arithmetic including wrap at `2**32`, round-trip
   `position <-> seq`, boundary exclusion, and the wrap-aware end.
 - Engine tests for: direct primary archive; backup held then backfilled;
@@ -46,22 +84,28 @@
   equality; conflicts in both source directions.
 - HTTP tests through `TestClient` for every endpoint, `409`/`422`/`404`
   paths, wrap-around query, re-delivery dedup, and per-domain isolation.
-- Demo script run against a live `uvicorn` process: exit 0, showing
-  wrap-around primary, backup→backfill, idempotent retry, and a late
-  conflict with `archived_content` retained and excluded from the clean
-  set.
+- Both demo scripts run against a live `uvicorn` process with exit 0:
+  `examples/demo.py` (wrap-around, backup→backfill, idempotent retry,
+  late conflict) and `examples/path_demo.py` (single→multiple candidates
+  via supplementary submission, per-hop alternatives, backup
+  re-delivery/backfill, conflict removing one branch).
+- Persistence check: verification result and `commit_seq` survive a full
+  `Reconciler` close/reopen against the same SQLite file; the `meta`
+  table is created idempotently on existing databases.
 - OpenAPI schema, `/docs`, bodyless backfill POST, and healthcheck all
-  respond `200`.
-- Pinned `requirements.txt` resolves from PyPI; `python:3.11-slim` base
-  tag exists; compose YAML parses.
-- `pyflakes` clean; `compileall` clean.
+  respond `200`; `POST /path-verifications` appears in the schema.
+- Pinned `requirements.txt` resolves from PyPI (no new dependencies
+  added; the feature uses stdlib only); `python:3.11-slim` base tag
+  exists; compose YAML parses.
+- `compileall` clean.
 
 ## Not done / limitations
 
 - **Not built with Docker here**: this environment has no Docker binary.
   The image build and `docker compose up` were therefore not executed; the
   Dockerfile, compose file and pinned requirements were validated only
-  statically (base tag lookup, wheel resolution, YAML parse).
+  statically (base tag lookup, wheel resolution, YAML parse). The service
+  and both demos were instead verified against a local `uvicorn`.
 - **No authentication / authorization** and no TLS termination; the API
   assumes it runs behind the NMS's trusted boundary.
 - **Backfill scans all stored backup packets** for the domain (or one
@@ -77,3 +121,14 @@
   sharing one database over a network filesystem.
 - **Error granularity**: a submission with any out-of-window record is
   rejected atomically with `422`; partially valid packets are not split.
+- **Path verification conventions**: flow records must carry the
+  five-tuple fields (`src_ip`, `dst_ip`, `src_port`, `dst_port`,
+  `protocol`) and `window_start_ms`/`window_end_ms` inline; records
+  without them are silently skipped as non-evidence. Tuple equality is
+  exact (e.g. `"6"` and `6` differ). There is no query pagination for
+  topologies with huge evidence sets, and DAG enumeration is hard-capped
+  at 10 000 sequences. `verification_id` identifies one response for
+  logging; re-verification is stateless (no stored job to resume).
+- **Snapshot granularity**: the read snapshot is per HTTP request; there
+  is no long-lived pinned historical version, so a re-check always reads
+  the latest committed state rather than an earlier `commit_seq`.

@@ -35,11 +35,23 @@ from __future__ import annotations
 import json
 import sqlite3
 import threading
+import uuid
 from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Iterator
 
+from .models import (
+    TUPLE_FIELDS,
+    WINDOW_END_FIELD,
+    WINDOW_START_FIELD,
+)
+from .topology import (
+    TopologyError,
+    closed_intersection,
+    enumerate_paths,
+    validate_topology,
+)
 from .window import (
     MODULUS,
     canonical_content,
@@ -51,6 +63,12 @@ from .window import (
 
 PRIMARY = "primary"
 BACKUP = "backup"
+
+# Upper bound on the number of candidate paths returned by one
+# verification, per the API contract.
+MAX_PATH_RESULTS = 2
+# Safety bound on DAG path enumeration itself.
+MAX_ENUMERATED_PATHS = 10_000
 
 _SCHEMA = """
 CREATE TABLE IF NOT EXISTS windows (
@@ -94,6 +112,11 @@ CREATE TABLE IF NOT EXISTS backup_packets (
 
 CREATE INDEX IF NOT EXISTS idx_backup_packets_lookup
     ON backup_packets (session_id, domain_id, start_seq);
+
+CREATE TABLE IF NOT EXISTS meta (
+    key   TEXT PRIMARY KEY,
+    value INTEGER NOT NULL
+);
 """
 
 
@@ -192,6 +215,9 @@ class Reconciler:
             conn.execute("PRAGMA journal_mode=WAL")
             conn.execute("PRAGMA synchronous=NORMAL")
             conn.executescript(_SCHEMA)
+            conn.execute(
+                "INSERT OR IGNORE INTO meta (key, value) VALUES ('commit_seq', 0)"
+            )
             conn.commit()
             self._conn = conn
 
@@ -216,6 +242,33 @@ class Reconciler:
             except Exception:
                 self.conn.rollback()
                 raise
+
+    def _commit_seq(self, conn: sqlite3.Connection) -> int:
+        row = conn.execute(
+            "SELECT value FROM meta WHERE key='commit_seq'"
+        ).fetchone()
+        return int(row["value"]) if row is not None else 0
+
+    def _bump_commit_seq(self, conn: sqlite3.Connection) -> None:
+        conn.execute(
+            "UPDATE meta SET value = value + 1 WHERE key='commit_seq'"
+        )
+
+    @contextmanager
+    def _read_snapshot(self) -> Iterator[tuple[sqlite3.Connection, int]]:
+        """Hold one read transaction over a single committed state.
+
+        Supplementary submissions can keep committing concurrently; this
+        snapshot keeps the whole verification on the state that was current
+        when it started (WAL readers do not block writers).
+        """
+        with self._lock:
+            conn = self.conn
+            conn.execute("BEGIN")
+            try:
+                yield conn, self._commit_seq(conn)
+            finally:
+                conn.rollback()
 
     # ------------------------------------------------------------------ windows
     def _register_window(
@@ -333,6 +386,8 @@ class Reconciler:
                     self._store_packet(
                         conn, session_id, domain_id, packet
                     )
+
+            self._bump_commit_seq(conn)
 
         return stats
 
@@ -482,6 +537,7 @@ class Reconciler:
                     elif outcome == "conflicted":
                         conflicted_positions.add((start_seq, position))
             stats.conflicts_detected = len(conflicted_positions)
+            self._bump_commit_seq(conn)
         return stats
 
     def _backfill_record(
@@ -694,6 +750,227 @@ class Reconciler:
                     "pending_backfill_records": summary_pending,
                 },
             }
+
+
+    # ------------------------------------------------------------- path verification
+    def verify_paths(self, request: dict[str, Any]) -> dict[str, Any]:
+        """Find DAG paths supported by clean archived evidence for one flow.
+
+        A candidate path is a distinct ingress-to-egress node sequence where
+        every observation point has at least one clean (non-conflicted)
+        archived record with the same five-tuple whose closed UTC-ms window
+        intersects the investigation window.  The whole scan reads one
+        committed snapshot; concurrent submissions cannot change the answer.
+        """
+        flow = request["flow"]
+        window = request["investigation_window"]
+        topology_model = request["topology"]
+        ingress = request["ingress_node"]
+        egress = request["egress_node"]
+
+        # Accept both plain dicts (engine callers/tests) and pydantic models
+        # (the HTTP layer passes model_dump() output today).
+        if hasattr(flow, "model_dump"):
+            flow = flow.model_dump()
+        if hasattr(window, "model_dump"):
+            window = window.model_dump()
+        if hasattr(topology_model, "model_dump"):
+            topology = topology_model.model_dump()
+        else:
+            topology = topology_model
+
+        # The API model carries observation-point descriptors per node; the
+        # generic topology helpers work on plain node-id strings.
+        topology_for_validation = {
+            "nodes": [node["node_id"] for node in topology["nodes"]],
+            "edges": topology["edges"],
+        }
+        validate_topology(topology_for_validation)
+        points = {node["node_id"]: node for node in topology["nodes"]}
+        if ingress not in points:
+            raise TopologyError(
+                f"ingress node {ingress!r} is not in the topology"
+            )
+        if egress not in points:
+            raise TopologyError(
+                f"egress node {egress!r} is not in the topology"
+            )
+
+        all_paths, topology_truncated = enumerate_paths(
+            topology_for_validation, ingress, egress, MAX_ENUMERATED_PATHS
+        )
+
+        with self._read_snapshot() as (conn, commit_seq):
+            evidence: dict[str, list[dict[str, Any]]] = {}
+            missing: set[str] = set()
+            for node_id, point in points.items():
+                matches = self._matching_records(
+                    conn,
+                    point["session_id"],
+                    point["observation_domain_id"],
+                    flow,
+                    window,
+                )
+                evidence[node_id] = matches
+                if not matches:
+                    missing.add(node_id)
+
+            candidates: list[dict[str, Any]] = []
+            for node_path in all_paths:
+                if any(node_id in missing for node_id in node_path):
+                    continue
+                hops: list[dict[str, Any]] = []
+                overlap_start = window["start_ms"]
+                overlap_end = window["end_ms"]
+                for node_id in node_path:
+                    point = points[node_id]
+                    matches = evidence[node_id]
+                    chosen = matches[0]
+                    hops.append(
+                        {
+                            "node_id": node_id,
+                            "session_id": point["session_id"],
+                            "observation_domain_id": point[
+                                "observation_domain_id"
+                            ],
+                            "matching_records": len(matches),
+                            "chosen": chosen,
+                            "alternatives": matches[1:],
+                        }
+                    )
+                    overlap_start = max(
+                        overlap_start, chosen["window_start_ms"]
+                    )
+                    overlap_end = min(overlap_end, chosen["window_end_ms"])
+                candidates.append(
+                    {
+                        "observation_points": node_path,
+                        "hops": hops,
+                        # Every hop already intersects the investigation
+                        # window by construction; they may still fail to share
+                        # one common instant among themselves.
+                        "overlap_start_ms": (
+                            overlap_start if overlap_start <= overlap_end
+                            else None
+                        ),
+                        "overlap_end_ms": (
+                            overlap_end if overlap_start <= overlap_end
+                            else None
+                        ),
+                    }
+                )
+
+        total_candidates = len(candidates)
+        results_truncated = total_candidates > MAX_PATH_RESULTS
+        returned = candidates[:MAX_PATH_RESULTS]
+        if total_candidates == 0:
+            status = "no_complete_evidence"
+        elif total_candidates == 1:
+            status = "single_candidate"
+        else:
+            status = "multiple_candidates"
+
+        return {
+            "verification_id": uuid.uuid4().hex,
+            "commit_seq": commit_seq,
+            "flow": flow,
+            "investigation_window": window,
+            "ingress_node": ingress,
+            "egress_node": egress,
+            "status": status,
+            "candidate_count": total_candidates,
+            "results_truncated": results_truncated,
+            "paths": returned,
+            "nodes_without_evidence": sorted(missing),
+            "topology_path_count": len(all_paths),
+            "topology_paths_truncated": topology_truncated,
+        }
+
+    def _matching_records(
+        self,
+        conn: sqlite3.Connection,
+        session_id: str,
+        domain_id: int,
+        flow: dict[str, Any],
+        window: dict[str, int],
+    ) -> list[dict[str, Any]]:
+        """Clean archived records matching the tuple and overlapping window.
+
+        Positions currently in conflict are excluded even though an archive
+        row may still exist there: the archive retains its first content but
+        such evidence is no longer trustworthy.
+        """
+        conflict_rows = conn.execute(
+            "SELECT DISTINCT start_seq, position FROM observations "
+            "WHERE session_id=? AND domain_id=? "
+            "GROUP BY start_seq, position HAVING COUNT(DISTINCT content) >= 2",
+            (session_id, domain_id),
+        ).fetchall()
+        conflicts = {
+            (int(row["start_seq"]), int(row["position"])) for row in conflict_rows
+        }
+
+        rows = conn.execute(
+            "SELECT start_seq, position, content, source FROM archive "
+            "WHERE session_id=? AND domain_id=? "
+            "ORDER BY start_seq, position",
+            (session_id, domain_id),
+        ).fetchall()
+
+        matches: list[dict[str, Any]] = []
+        for row in rows:
+            start_seq = int(row["start_seq"])
+            position = int(row["position"])
+            if (start_seq, position) in conflicts:
+                continue
+            record = json.loads(row["content"])
+            if not _record_matches_flow(record, flow, window):
+                continue
+            matches.append(
+                {
+                    "session_id": session_id,
+                    "observation_domain_id": domain_id,
+                    "window_start_seq": start_seq,
+                    "position": position,
+                    "seq": seq_at_position(start_seq, position),
+                    "record": record,
+                    "window_start_ms": int(record[WINDOW_START_FIELD]),
+                    "window_end_ms": int(record[WINDOW_END_FIELD]),
+                    "source": row["source"],
+                }
+            )
+        return matches
+
+
+def _record_matches_flow(
+    record: Any, flow: dict[str, Any], window: dict[str, int]
+) -> bool:
+    """Five-tuple equality plus closed-intersection with the probe window."""
+    if not isinstance(record, dict):
+        return False
+    for field in TUPLE_FIELDS:
+        if field not in record or record[field] != flow[field]:
+            return False
+    start_value = record.get(WINDOW_START_FIELD)
+    end_value = record.get(WINDOW_END_FIELD)
+    # Booleans are ints in Python; do not accept them as timestamps.
+    if (
+        not isinstance(start_value, int)
+        or isinstance(start_value, bool)
+        or not isinstance(end_value, int)
+        or isinstance(end_value, bool)
+        or end_value < start_value
+    ):
+        return False
+    return (
+        closed_intersection(
+            start_value,
+            end_value,
+            window["start_ms"],
+            window["end_ms"],
+        )
+        is not None
+    )
 
 
 def _gap_intervals(covered: list[int], expected: int) -> list[tuple[int, int]]:
